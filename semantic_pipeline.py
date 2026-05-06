@@ -21,8 +21,18 @@ def load_and_preprocess(filepath):
         pandas DataFrame with at least columns: 'text', plus any
         preprocessing columns you add (e.g., cleaned text).
     """
-    # TODO: Load the CSV, handle missing values, ensure text column is clean
-    pass
+    df = pd.read_csv(filepath)
+    if "text" not in df.columns:
+        raise ValueError("Input CSV must contain a 'text' column")
+
+    df = df.dropna(subset=["text"]).copy()
+    df["text"] = df["text"].astype(str).str.strip()
+    df = df[df["text"] != ""]
+
+    if "language" in df.columns:
+        df = df[df["language"].astype(str).str.lower().str.strip() == "en"]
+
+    return df.reset_index(drop=True)
 
 
 def run_ner(texts):
@@ -35,9 +45,22 @@ def run_ner(texts):
         pandas DataFrame with columns: 'text_index', 'entity_text',
         'entity_label'. Each row is one extracted entity.
     """
-    # TODO: Load a spaCy model, process each text, extract entities,
-    #       and collect into a DataFrame
-    pass
+    nlp = spacy.load("en_core_web_sm")
+
+    rows = []
+    for text_index, doc in enumerate(nlp.pipe([str(text) for text in texts])):
+        for ent in doc.ents:
+            rows.append({
+                "text_index": text_index,
+                "entity_text": ent.text.strip(),
+                "entity_label": ent.label_,
+            })
+
+    entity_df = pd.DataFrame(
+        rows,
+        columns=["text_index", "entity_text", "entity_label"],
+    )
+    return entity_df.astype({"text_index": "int64"})
 
 
 def compute_embeddings(texts, tokenizer, model):
@@ -55,9 +78,35 @@ def compute_embeddings(texts, tokenizer, model):
         numpy array of shape (n_texts, 768).
     """
     import torch
-    # TODO: Iterate over texts, tokenize with padding/truncation,
-    #       run model forward pass (with torch.no_grad()), mean-pool hidden states
-    pass
+
+    if not texts:
+        hidden_size = getattr(getattr(model, "config", None), "hidden_size", 768)
+        return np.empty((0, hidden_size))
+
+    device = next(model.parameters()).device
+    embeddings = []
+
+    for text in texts:
+        encoded = tokenizer(
+            str(text),
+            return_tensors="pt",
+            padding=True,
+            truncation=True,
+        )
+        encoded = {key: value.to(device) for key, value in encoded.items()}
+
+        with torch.no_grad():
+            outputs = model(**encoded)
+
+        last_hidden = outputs.last_hidden_state
+        attention_mask = encoded["attention_mask"].unsqueeze(-1).float()
+        pooled = (
+            (last_hidden * attention_mask).sum(dim=1)
+            / attention_mask.sum(dim=1).clamp(min=1e-9)
+        )
+        embeddings.append(pooled.squeeze(0).detach().cpu().numpy())
+
+    return np.vstack(embeddings)
 
 
 def semantic_search(query, corpus_embeddings, corpus_texts, top_k=5):
@@ -72,9 +121,26 @@ def semantic_search(query, corpus_embeddings, corpus_texts, top_k=5):
     Returns:
         List of (text, similarity_score) tuples, sorted by similarity descending.
     """
-    # TODO: Compute cosine similarity between query and all corpus embeddings,
-    #       sort by similarity, return top-k results
-    pass
+    if top_k <= 0 or len(corpus_texts) == 0:
+        return []
+
+    query_embedding = np.asarray(query, dtype=float).reshape(-1)
+    corpus_embeddings = np.asarray(corpus_embeddings, dtype=float)
+    if corpus_embeddings.ndim == 1:
+        corpus_embeddings = corpus_embeddings.reshape(1, -1)
+
+    query_norm = np.linalg.norm(query_embedding)
+    corpus_norms = np.linalg.norm(corpus_embeddings, axis=1)
+    denominator = np.maximum(corpus_norms * query_norm, 1e-12)
+    similarities = (corpus_embeddings @ query_embedding) / denominator
+
+    result_count = min(top_k, len(corpus_texts), len(similarities))
+    top_indices = np.argsort(similarities)[::-1][:result_count]
+
+    return [
+        (corpus_texts[index], float(similarities[index]))
+        for index in top_indices
+    ]
 
 
 def enrich_with_entities(search_results, entity_df, corpus_texts):
@@ -94,13 +160,30 @@ def enrich_with_entities(search_results, entity_df, corpus_texts):
         List of dictionaries, each with keys:
         'text', 'similarity', 'entities' (list of {'text': ..., 'label': ...}).
     """
-    # TODO: For each (text, score) in search_results, find the text's
-    #       position in corpus_texts (this is the text_index).
-    # TODO: Filter entity_df to rows where text_index matches, then build
-    #       a list of {'text': entity_text, 'label': entity_label} dicts.
-    # TODO: Return one dict per search result with keys text, similarity,
-    #       entities.
-    pass
+    enriched_results = []
+
+    for text, score in search_results:
+        try:
+            text_index = corpus_texts.index(text)
+        except ValueError:
+            text_index = None
+
+        if text_index is None or entity_df.empty:
+            matching_entities = entity_df.iloc[0:0]
+        else:
+            matching_entities = entity_df[entity_df["text_index"] == text_index]
+
+        entities = [
+            {"text": row["entity_text"], "label": row["entity_label"]}
+            for _, row in matching_entities.iterrows()
+        ]
+        enriched_results.append({
+            "text": text,
+            "similarity": float(score),
+            "entities": entities,
+        })
+
+    return enriched_results
 
 
 def demonstrate_pipeline(corpus_df, entity_df, embeddings, queries,
@@ -123,13 +206,19 @@ def demonstrate_pipeline(corpus_df, entity_df, embeddings, queries,
     Returns:
         Dictionary mapping each query string to its enriched results list.
     """
-    # TODO: For each query, compute the query embedding by calling
-    #       compute_embeddings([query], tokenizer, model)[0].
-    # TODO: Call semantic_search with the query embedding and the corpus.
-    # TODO: Call enrich_with_entities, passing corpus_df['text'].tolist()
-    #       as corpus_texts.
-    # TODO: Collect into a dict keyed by the query string and return it.
-    pass
+    corpus_texts = corpus_df["text"].tolist()
+    results_by_query = {}
+
+    for query in queries:
+        query_embedding = compute_embeddings([query], tokenizer, model)[0]
+        search_results = semantic_search(query_embedding, embeddings, corpus_texts)
+        results_by_query[query] = enrich_with_entities(
+            search_results,
+            entity_df,
+            corpus_texts,
+        )
+
+    return results_by_query
 
 
 if __name__ == "__main__":
@@ -165,7 +254,9 @@ if __name__ == "__main__":
             if results:
                 for q, enriched in results.items():
                     print(f"\nQuery: {q}")
-                    for r in enriched[:3]:
-                        print(f"  Score: {r['similarity']:.4f}")
-                        print(f"  Text: {r['text'][:100]}...")
-                        print(f"  Entities: {r['entities'][:5]}")
+                    for rank, r in enumerate(enriched, start=1):
+                        preview = r["text"].replace("\n", " ")[:100]
+                        print(f"  Result {rank}")
+                        print(f"    Score: {r['similarity']:.4f}")
+                        print(f"    Text: {preview}...")
+                        print(f"    Entities: {r['entities'][:5]}")
